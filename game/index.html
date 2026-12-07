@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumen Drift — Cartographer of the Quiet Deep</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #030612; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="Lumen Drift space exploration game"></canvas>
+<script>
+'use strict';
+
+// Lumen Drift is a small original exploration game. The player pilots a survey
+// ship through a seeded star chart, scans strange worlds, gathers lumen and
+// alloy, avoids drifting hazards, and returns discoveries to the log.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width;
+const H = canvas.height;
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot') || '';
+let seed = Number(params.get('seed') || 71207) >>> 0;
+
+function rand() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+function range(a, b) { return a + rand() * (b - a); }
+function pick(list) { return list[Math.floor(rand() * list.length)]; }
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+const planetNames = [
+  'Vesperine', 'Ondara', 'Kitefall', 'Mirelle', 'Sable Minor', 'Ivo',
+  'Threnody', 'Auralis', 'Pale Harbor', 'Nixie', 'Orison', 'Cinder Vale'
+];
+const planetKinds = [
+  'glass desert', 'tidal archive', 'singing reef', 'frozen orchard',
+  'ember steppe', 'mirror ocean', 'hollow moon', 'violet jungle'
+];
+const discoveries = [
+  'a lighthouse buried under blue salt',
+  'rain that falls upward at dawn',
+  'a forest of tuning forks',
+  'ancient route markers in orbit',
+  'a sea that remembers every ship',
+  'crystals growing in perfect spirals',
+  'a silent city beneath the ice',
+  'wind carrying fragments of old songs'
+];
+
+const stars = Array.from({ length: 260 }, () => ({
+  x: rand() * W,
+  y: rand() * H,
+  r: range(0.6, 2.2),
+  tw: range(0, Math.PI * 2)
+}));
+const nebulae = Array.from({ length: 9 }, (_, i) => ({
+  x: range(80, W - 80),
+  y: range(60, H - 60),
+  r: range(90, 230),
+  hue: [222, 258, 188, 318, 205][i % 5]
+}));
+const planets = planetNames.map((name, i) => {
+  const angle = (i / planetNames.length) * Math.PI * 2 + range(-0.18, 0.18);
+  const radius = range(150, 470);
+  return {
+    name,
+    kind: planetKinds[i % planetKinds.length],
+    discovery: discoveries[i % discoveries.length],
+    x: clamp(640 + Math.cos(angle) * radius, 90, 920),
+    y: clamp(360 + Math.sin(angle) * radius * 0.62, 80, 650),
+    r: range(18, 42),
+    hue: Math.floor(range(150, 340)),
+    ring: rand() > 0.62,
+    scanned: false,
+    landed: false,
+    lumen: Math.floor(range(18, 64)),
+    alloy: Math.floor(range(4, 22))
+  };
+});
+const hazards = Array.from({ length: 16 }, () => ({
+  x: range(60, 950),
+  y: range(60, 660),
+  r: range(8, 24),
+  vx: range(-0.22, 0.22),
+  vy: range(-0.18, 0.18),
+  spin: range(0, Math.PI * 2)
+}));
+const beacons = Array.from({ length: 7 }, (_, i) => ({
+  x: 120 + i * 135 + range(-25, 25),
+  y: 110 + (i % 3) * 220 + range(-35, 35),
+  found: false
+}));
+
+const ship = { x: 150, y: 560, vx: 0, vy: 0, angle: -0.5, target: null };
+const state = {
+  mode: shot ? 'play' : 'title',
+  fuel: 100,
+  oxygen: 100,
+  hull: 100,
+  lumen: 12,
+  alloy: 6,
+  charts: 0,
+  score: 0,
+  time: 0,
+  message: 'Chart the Quiet Deep. Scan worlds, gather lumen, and keep the ship alive.',
+  log: ['Departure from Pale Harbor.', 'Long-range sensors awake.'],
+  selected: planets[0],
+  won: false,
+  lost: false
+};
+const keys = new Set();
+
+function addLog(text) {
+  state.log.unshift(text);
+  state.log = state.log.slice(0, 7);
+}
+function nearestPlanet() {
+  return planets.reduce((best, p) => dist(ship, p) < dist(ship, best) ? p : best, planets[0]);
+}
+function scanSelected() {
+  const p = state.selected || nearestPlanet();
+  if (dist(ship, p) > 150) {
+    state.message = `Move closer to ${p.name} before scanning.`;
+    return;
+  }
+  if (!p.scanned) {
+    p.scanned = true;
+    state.charts += 1;
+    state.score += 120;
+    state.message = `${p.name} charted: ${p.kind}.`;
+    addLog(`Scanned ${p.name}: ${p.discovery}.`);
+  } else if (!p.landed) {
+    p.landed = true;
+    state.lumen += p.lumen;
+    state.alloy += p.alloy;
+    state.fuel = clamp(state.fuel + 18, 0, 100);
+    state.oxygen = clamp(state.oxygen + 14, 0, 100);
+    state.score += 180 + p.lumen;
+    state.message = `Survey complete on ${p.name}: +${p.lumen} lumen, +${p.alloy} alloy.`;
+    addLog(`Landed on ${p.name}; stores replenished.`);
+  } else {
+    state.message = `${p.name} is already fully surveyed.`;
+  }
+  if (state.charts >= 8 && state.lumen >= 180) {
+    state.won = true;
+    state.mode = 'end';
+  }
+}
+function repair() {
+  if (state.alloy >= 8 && state.hull < 100) {
+    state.alloy -= 8;
+    state.hull = clamp(state.hull + 28, 0, 100);
+    state.message = 'Hull patched with alloy plates.';
+    addLog('Emergency hull repair complete.');
+  } else {
+    state.message = 'Repair needs 8 alloy and a damaged hull.';
+  }
+}
+function reset() {
+  ship.x = 150; ship.y = 560; ship.vx = 0; ship.vy = 0; ship.target = null;
+  state.mode = 'play'; state.fuel = 100; state.oxygen = 100; state.hull = 100;
+  state.lumen = 12; state.alloy = 6; state.charts = 0; state.score = 0;
+  state.won = false; state.lost = false;
+  state.log = ['Departure from Pale Harbor.', 'Long-range sensors awake.'];
+  planets.forEach(p => { p.scanned = false; p.landed = false; });
+  beacons.forEach(b => { b.found = false; });
+}
+
+addEventListener('keydown', e => {
+  keys.add(e.key.toLowerCase());
+  if (e.key === 'Enter' && state.mode !== 'play') reset();
+  if (e.key.toLowerCase() === 'e') scanSelected();
+  if (e.key.toLowerCase() === 'r') repair();
+  if (e.key.toLowerCase() === 'p') state.mode = state.mode === 'pause' ? 'play' : 'pause';
+});
+addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+canvas.addEventListener('pointerdown', e => {
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * W / rect.width;
+  const y = (e.clientY - rect.top) * H / rect.height;
+  if (state.mode !== 'play') { reset(); return; }
+  const clicked = planets.find(p => Math.hypot(x - p.x, y - p.y) < p.r + 18);
+  if (clicked) {
+    state.selected = clicked;
+    ship.target = { x: clicked.x, y: clicked.y };
+    state.message = `Course set for ${clicked.name}.`;
+  } else if (x < 980) {
+    ship.target = { x, y };
+  }
+});
+
+function update(dt) {
+  state.time += dt;
+  if (state.mode !== 'play') return;
+  let ax = 0, ay = 0;
+  if (keys.has('a') || keys.has('arrowleft')) ax -= 1;
+  if (keys.has('d') || keys.has('arrowright')) ax += 1;
+  if (keys.has('w') || keys.has('arrowup')) ay -= 1;
+  if (keys.has('s') || keys.has('arrowdown')) ay += 1;
+  if (ship.target && ax === 0 && ay === 0) {
+    const dx = ship.target.x - ship.x;
+    const dy = ship.target.y - ship.y;
+    const d = Math.hypot(dx, dy);
+    if (d > 28) { ax = dx / d; ay = dy / d; } else ship.target = null;
+  }
+  const thrust = Math.hypot(ax, ay) > 0 && state.fuel > 0;
+  if (thrust) {
+    ship.vx += ax * 0.11;
+    ship.vy += ay * 0.11;
+    ship.angle = Math.atan2(ay, ax);
+    state.fuel = clamp(state.fuel - dt * 1.7, 0, 100);
+  }
+  ship.vx *= 0.985;
+  ship.vy *= 0.985;
+  ship.x = clamp(ship.x + ship.vx, 35, 955);
+  ship.y = clamp(ship.y + ship.vy, 35, 685);
+  state.oxygen = clamp(state.oxygen - dt * 0.55, 0, 100);
+
+  for (const h of hazards) {
+    h.x += h.vx; h.y += h.vy; h.spin += dt * 0.4;
+    if (h.x < 30 || h.x > 960) h.vx *= -1;
+    if (h.y < 30 || h.y > 690) h.vy *= -1;
+    if (Math.hypot(ship.x - h.x, ship.y - h.y) < h.r + 14) {
+      state.hull = clamp(state.hull - dt * 9, 0, 100);
+      state.message = 'Asteroid shear! Break away or repair with R.';
+    }
+  }
+  for (const b of beacons) {
+    if (!b.found && Math.hypot(ship.x - b.x, ship.y - b.y) < 34) {
+      b.found = true;
+      state.lumen += 16;
+      state.score += 90;
+      addLog('Recovered a drifting route beacon: +16 lumen.');
+    }
+  }
+  const near = nearestPlanet();
+  if (!shot && dist(ship, near) < 150) state.selected = near;
+  if (state.hull <= 0 || state.oxygen <= 0 || (state.fuel <= 0 && Math.hypot(ship.vx, ship.vy) < 0.05)) {
+    state.lost = true;
+    state.mode = 'end';
+  }
+}
+
+function panel(x, y, w, h, title) {
+  ctx.fillStyle = 'rgba(5, 12, 32, 0.82)';
+  ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 14); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#bae6fd';
+  ctx.font = '700 13px system-ui, sans-serif';
+  ctx.fillText(title, x + 16, y + 24);
+}
+function bar(x, y, w, label, value, color) {
+  ctx.fillStyle = '#cbd5e1'; ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText(label, x, y);
+  ctx.fillStyle = 'rgba(148,163,184,.25)'; ctx.fillRect(x + 62, y - 10, w, 9);
+  ctx.fillStyle = color; ctx.fillRect(x + 62, y - 10, w * clamp(value, 0, 100) / 100, 9);
+  ctx.fillStyle = '#e2e8f0'; ctx.fillText(String(Math.round(value)), x + 68 + w, y);
+}
+function drawPlanet(p) {
+  const glow = ctx.createRadialGradient(p.x - p.r * 0.35, p.y - p.r * 0.35, 2, p.x, p.y, p.r * 1.8);
+  glow.addColorStop(0, `hsla(${p.hue}, 90%, 78%, .95)`);
+  glow.addColorStop(0.45, `hsla(${p.hue}, 75%, 48%, .9)`);
+  glow.addColorStop(1, `hsla(${p.hue}, 80%, 28%, 0)`);
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = `hsl(${p.hue}, 68%, 52%)`;
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.28)';
+  ctx.beginPath(); ctx.ellipse(p.x - p.r * .3, p.y - p.r * .25, p.r * .48, p.r * .2, -0.5, 0, Math.PI * 2); ctx.fill();
+  if (p.ring) {
+    ctx.strokeStyle = 'rgba(226,232,240,.65)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r * 1.55, p.r * .38, -0.25, 0, Math.PI * 2); ctx.stroke();
+  }
+  if (state.selected === p) {
+    ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 2; ctx.setLineDash([6, 6]);
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 14, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.fillStyle = p.scanned ? '#fef3c7' : '#e2e8f0';
+  ctx.font = '600 12px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(p.scanned ? p.name : '?', p.x, p.y + p.r + 18);
+  ctx.textAlign = 'left';
+}
+function drawShip() {
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  ctx.rotate(ship.angle);
+  const flame = 16 + Math.sin(state.time * 18) * 5;
+  ctx.fillStyle = 'rgba(251,191,36,.85)';
+  ctx.beginPath(); ctx.moveTo(-16, 0); ctx.lineTo(-16 - flame, -6); ctx.lineTo(-16 - flame, 6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#e0f2fe';
+  ctx.beginPath(); ctx.moveTo(24, 0); ctx.lineTo(-14, -13); ctx.lineTo(-7, 0); ctx.lineTo(-14, 13); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath(); ctx.arc(5, 0, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function draw() {
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#020617'); bg.addColorStop(.55, '#0f172a'); bg.addColorStop(1, '#1e1b4b');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  for (const n of nebulae) {
+    const g = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.r);
+    g.addColorStop(0, `hsla(${n.hue}, 85%, 62%, .20)`);
+    g.addColorStop(1, `hsla(${n.hue}, 85%, 62%, 0)`);
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const s of stars) {
+    ctx.globalAlpha = .45 + Math.sin(state.time * 2 + s.tw) * .3;
+    ctx.fillStyle = '#e0f2fe'; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = 'rgba(125,211,252,.13)';
+  for (let x = 80; x < 980; x += 90) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 70; y < H; y += 90) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(980, y); ctx.stroke(); }
+
+  if (ship.target) {
+    ctx.strokeStyle = 'rgba(253,230,138,.7)'; ctx.setLineDash([5, 7]);
+    ctx.beginPath(); ctx.moveTo(ship.x, ship.y); ctx.lineTo(ship.target.x, ship.target.y); ctx.stroke(); ctx.setLineDash([]);
+  }
+  for (const b of beacons) {
+    ctx.fillStyle = b.found ? 'rgba(148,163,184,.35)' : '#facc15';
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.found ? 3 : 5 + Math.sin(state.time * 5) * 1.5, 0, Math.PI * 2); ctx.fill();
+  }
+  planets.forEach(drawPlanet);
+  for (const h of hazards) {
+    ctx.save(); ctx.translate(h.x, h.y); ctx.rotate(h.spin);
+    ctx.fillStyle = '#78716c'; ctx.strokeStyle = '#d6d3d1';
+    ctx.beginPath();
+    for (let i = 0; i < 7; i++) {
+      const a = i / 7 * Math.PI * 2;
+      const r = h.r * (0.72 + ((i * 37) % 10) / 28);
+      if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r); else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore();
+  }
+  drawShip();
+
+  panel(990, 18, 272, 205, 'SHIP RESOURCES');
+  bar(1008, 62, 118, 'Fuel', state.fuel, '#38bdf8');
+  bar(1008, 88, 118, 'Oxygen', state.oxygen, '#34d399');
+  bar(1008, 114, 118, 'Hull', state.hull, '#fb7185');
+  ctx.fillStyle = '#e2e8f0'; ctx.font = '15px system-ui, sans-serif';
+  ctx.fillText(`Lumen  ${state.lumen}`, 1008, 148);
+  ctx.fillText(`Alloy  ${state.alloy}`, 1008, 172);
+  ctx.fillText(`Charts ${state.charts}/8   Score ${state.score}`, 1008, 196);
+
+  panel(990, 238, 272, 168, 'SELECTED WORLD');
+  const p = state.selected;
+  ctx.fillStyle = '#fef3c7'; ctx.font = '700 22px system-ui, sans-serif';
+  ctx.fillText(p.scanned ? p.name : 'Unknown world', 1008, 288);
+  ctx.fillStyle = '#cbd5e1'; ctx.font = '14px system-ui, sans-serif';
+  ctx.fillText(p.scanned ? p.kind : 'Approach and press E to scan.', 1008, 314);
+  ctx.fillText(`Distance ${Math.round(dist(ship, p))} km`, 1008, 338);
+  ctx.fillText(p.landed ? 'Survey complete.' : p.scanned ? 'Press E again to land.' : 'Click a planet to set course.', 1008, 362);
+  ctx.fillText('Goal: chart 8 worlds + 180 lumen.', 1008, 386);
+
+  panel(990, 421, 272, 281, 'DISCOVERY LOG');
+  ctx.font = '13px system-ui, sans-serif';
+  state.log.forEach((line, i) => {
+    ctx.fillStyle = i === 0 ? '#fef3c7' : '#cbd5e1';
+    const words = line.split(' ');
+    let row = '', y = 468 + i * 32;
+    for (const word of words) {
+      if ((row + ' ' + word).length > 34) { ctx.fillText(row, 1008, y); y += 16; row = word; }
+      else row = row ? row + ' ' + word : word;
+    }
+    ctx.fillText(row, 1008, y);
+  });
+
+  ctx.fillStyle = 'rgba(2,6,23,.78)'; ctx.fillRect(18, 664, 950, 42);
+  ctx.fillStyle = '#e0f2fe'; ctx.font = '15px system-ui, sans-serif';
+  ctx.fillText(state.message, 34, 690);
+  ctx.fillStyle = '#94a3b8'; ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText('WASD / arrows thrust · click planet course · E scan/land · R repair · P pause', 34, 650);
+
+  if (state.mode === 'title' || state.mode === 'end' || state.mode === 'pause') {
+    ctx.fillStyle = 'rgba(2,6,23,.72)'; ctx.fillRect(0, 0, 980, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fde68a'; ctx.font = '800 64px Georgia, serif';
+    ctx.fillText(state.mode === 'pause' ? 'PAUSED' : state.won ? 'CHART COMPLETE' : state.lost ? 'SIGNAL LOST' : 'LUMEN DRIFT', 490, 250);
+    ctx.fillStyle = '#e0f2fe'; ctx.font = '22px system-ui, sans-serif';
+    ctx.fillText(state.mode === 'title' ? 'Cartographer of the Quiet Deep' : `Score ${state.score} · Charts ${state.charts} · Lumen ${state.lumen}`, 490, 300);
+    ctx.font = '17px system-ui, sans-serif'; ctx.fillStyle = '#cbd5e1';
+    ctx.fillText(state.mode === 'pause' ? 'Press P to resume.' : 'Click or press Enter to begin the survey.', 490, 350);
+    ctx.fillText('Scan 8 worlds, gather 180 lumen, and bring the log home.', 490, 382);
+    ctx.textAlign = 'left';
+  }
+}
+
+if (shot === 'play') {
+  ship.x = 470; ship.y = 390; ship.angle = -0.35;
+  state.selected = planets[3];
+  planets[0].scanned = true; planets[1].scanned = true; planets[3].scanned = true;
+  state.charts = 3; state.lumen = 96; state.alloy = 18; state.score = 640;
+  state.log = ['Scanned Mirelle: a forest of tuning forks.', 'Recovered a drifting route beacon: +16 lumen.', 'Scanned Ondara: rain that falls upward at dawn.'];
+  state.message = 'Mirelle is in range. Press E to land and gather lumen.';
+}
+if (shot === 'end') {
+  state.mode = 'end'; state.won = true; state.charts = 8; state.lumen = 214; state.score = 2380;
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
